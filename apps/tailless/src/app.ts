@@ -1,19 +1,25 @@
 /** Frontend command orchestration; all agent operations go through ACP. */
-import { resolve } from "node:path";
 import { AcpClient } from "./client.ts";
 import { COMMANDS } from "./commands.ts";
 import type { Config } from "./config.ts";
-import { discoverExtensions } from "./extensions.ts";
+import { extensionManager } from "./extension-manifest.ts";
+import { ExtensionSync } from "./extension-sync.ts";
 import { array, message, object, RpcError, string } from "./json.ts";
 import type { ClientProtocolModule } from "./modules.ts";
+import { Sources } from "./sources.ts";
 import { FrontendUI } from "./ui.ts";
 
 /** Run an independently configured ACP terminal frontend. */
 export class FrontendApp {
-	readonly client = new AcpClient();
+	private readonly standalone = new AcpClient();
+	private sources?: Sources;
+	private singleWorking?: AcpClient;
+	get client(): AcpClient {
+		return this.sources?.visible?.client ?? this.singleWorking ?? this.standalone;
+	}
 	readonly ui: FrontendUI;
 	private readonly config: Config;
-	private paths: string[];
+	private sync: ExtensionSync;
 	constructor(config: Config, modules: ClientProtocolModule[] = []) {
 		this.config = config;
 		for (const module of modules) {
@@ -24,8 +30,10 @@ export class FrontendApp {
 		for (const name of config.experimental ?? [])
 			if (!this.client.modules.some((module) => module.id === name))
 				throw new Error(`Missing experimental composition: ${name}`);
+		this.standalone.declare(extensionManager, { version: 1 });
 		this.ui = new FrontendUI(this.client, { keybindings: config.keybindings });
-		this.paths = [...new Set([...config.extensions, ...discoverExtensions(resolve(".pi-acp/extensions"))])];
+		this.sync = new ExtensionSync(this.ui);
+		if (config.sources) this.sources = new Sources(config.sources, this.ui, modules, this.sync);
 		this.ui.onSubmit = (text) => {
 			void this.submit(text).catch((error) => {
 				if (!this.ui.getEditorText() && !(error instanceof RpcError && error.code === -32800))
@@ -38,14 +46,18 @@ export class FrontendApp {
 		};
 	}
 
-	/** Load local capabilities before initiating the peer handshake. */
-	async start(resume?: string, attach?: string): Promise<void> {
+	/** Start the editor and negotiate before opening the selected session. */
+	async start(resume?: string, attach?: string, source?: string): Promise<void> {
 		if (resume && attach) throw new Error("Choose --resume or --attach");
 		this.ui.setTheme(this.config.theme);
-		for (const path of this.paths) await this.ui.extensions.load(path);
 		this.ui.start();
+		if (this.config.extensions.length)
+			this.ui.notify("Local extension paths do not activate for connected sessions. Use a harness package offer.");
 		try {
-			await this.connect(resume, attach);
+			if (this.sources && resume) await this.sources.resume(source ?? "", resume);
+			else if (this.sources && attach) throw new Error("Startup --attach requires an independent single endpoint");
+			else if (this.sources) await this.sources.pick();
+			else await this.connect(resume, attach);
 		} catch (error) {
 			this.ui.notify(message(error));
 		}
@@ -53,14 +65,16 @@ export class FrontendApp {
 
 	/** Dispose local extensions and restore the terminal without claiming remote cancellation. */
 	async stop(): Promise<void> {
-		this.client.disconnect();
-		await this.ui.extensions.dispose();
+		this.sources?.disconnectAll();
+		this.standalone.disconnect();
+		this.sync.stop();
+		await this.ui.disposeExtensions();
 		this.ui.stop();
 	}
 
 	private async connect(resume?: string, attach?: string): Promise<void> {
-		await this.client.connect(this.config.launch);
-		const methods = this.client.getAuthMethods();
+		if (!this.standalone.connected) await this.standalone.connect(this.config.launch);
+		const methods = this.standalone.getAuthMethods();
 		if (methods.length)
 			this.ui.notify(
 				`Authentication available: ${methods.map((value) => String(this.client.version === 2 ? object(value).methodId : object(value).id)).join(", ")}. Use /login <id> if required.`,
@@ -69,9 +83,52 @@ export class FrontendApp {
 			const command = this.client.modules.find((module) => module.commands?.attach)?.commands?.attach;
 			if (!command) throw new Error("Experimental attach is not enabled");
 			await command(attach, this.client, this.ui);
-		} else if (resume) await this.client.resume(resume, this.config.peerCwd);
-		else await this.client.newSession(this.config.peerCwd);
+		} else await this.openSingle(resume, this.config.peerCwd);
 	}
+
+	private async openSingle(
+		resume?: string,
+		cwd = this.config.peerCwd,
+		mode: "fresh" | "reconnect" = "fresh",
+	): Promise<void> {
+		if (!this.standalone.connected) throw new Error("Not connected. Use /connect.");
+		const prepared = await this.sync.prepare(
+			this.standalone,
+			{
+				identity: JSON.stringify(["standalone", this.config.launch]),
+				label: "configured endpoint",
+				signers: this.config.extensionSigners ?? [],
+			},
+			undefined,
+			() => {
+				const client = new AcpClient();
+				client.declare(extensionManager, { version: 1 });
+				for (const module of this.standalone.modules) client.use(module);
+				return client;
+			},
+			async (client, version) => {
+				this.ui.observeClient(client);
+				await client.connect(this.config.launch, version);
+			},
+			mode,
+		);
+		if (!prepared) return;
+		const meta = prepared.binding ? { [extensionManager]: prepared.binding } : undefined;
+		if (resume) await prepared.client.resume(resume, cwd, meta);
+		const id = resume ?? (await prepared.client.newSession(cwd, [], meta));
+		this.singleWorking = prepared.client;
+		this.ui.showClient(prepared.client, "");
+		if (prepared.binding && mode === "fresh")
+			prepared.client.onTransportLost = () => {
+				prepared.client.onTransportLost = undefined;
+				void (async () => {
+					await this.ui.releaseExtensions(prepared.client);
+					if (!this.standalone.connected) await this.standalone.connect(this.config.launch);
+					await this.openSingle(id, cwd, "reconnect");
+				})().catch((error: unknown) => this.ui.notify(`Reconnect failed: ${message(error)}. Use /connect.`));
+			};
+	}
+
 	private async submit(text: string): Promise<void> {
 		if (!text.trim()) return;
 		if (!text.startsWith("/")) {
@@ -92,15 +149,23 @@ export class FrontendApp {
 				);
 				break;
 			case "connect":
-				await this.connect();
+				if (this.sources) await this.sources.pick();
+				else await this.connect();
 				break;
 			case "disconnect":
 				this.client.disconnect();
+				await this.ui.releaseExtensions(this.client);
+				if (!this.sources && this.client !== this.standalone) this.standalone.disconnect();
 				break;
 			case "new":
-				await this.client.newSession(this.config.peerCwd);
+				if (this.sources) await this.sources.create(args || undefined);
+				else await this.openSingle();
 				break;
 			case "sessions": {
+				if (this.sources) {
+					await this.sources.pick();
+					break;
+				}
 				const sessions = await this.client.listSessions();
 				const options = sessions.map((value) => object(value));
 				const selected = await this.ui.select(
@@ -109,13 +174,17 @@ export class FrontendApp {
 				);
 				if (selected) {
 					const entry = options.find((entry) => entry.sessionId === selected)!;
-					await this.client.resume(selected, string(entry.cwd));
+					await this.openSingle(selected, string(entry.cwd));
 				}
 				break;
 			}
-			case "resume":
-				await this.client.resume(args, this.config.peerCwd);
+			case "resume": {
+				if (this.sources) {
+					const [source, id] = args.split(/\s+/, 2);
+					await this.sources.resume(source ?? "", id ?? "");
+				} else await this.openSingle(args);
 				break;
+			}
 			case "switch": {
 				if (!this.client.model.sessions.get(args)?.active) throw new Error("Session is not active. Use /resume.");
 				this.client.model.visible = args;
@@ -127,7 +196,8 @@ export class FrontendApp {
 				break;
 			case "login":
 				await this.client.login(args);
-				await this.client.newSession(this.config.peerCwd);
+				if (this.sources) await this.sources.create();
+				else await this.openSingle();
 				break;
 			case "logout":
 				await this.client.logout();
@@ -167,8 +237,9 @@ export class FrontendApp {
 				this.ui.setTheme(args);
 				break;
 			case "reload":
-				for (const path of this.paths) await this.ui.extensions.load(path);
-				this.ui.refresh();
+				this.ui.notify(
+					"Managed extensions reload during connection setup. Use /connect to review the current offer.",
+				);
 				break;
 			case "tasks": {
 				const capability = this.client.capability("com.example/tasks");

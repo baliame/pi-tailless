@@ -21,6 +21,7 @@ export class AcpClient {
 	reconnectRequired = false;
 	onDiagnostic: (text: string) => void = () => {};
 	onStatus: () => void = () => {};
+	onTransportLost?: () => void;
 	onCustomRequest: RequestHandler = async () => {
 		throw new RpcError(-32601, "Method not found");
 	};
@@ -117,7 +118,7 @@ export class AcpClient {
 	}
 
 	/** Initialize v2 first, using a single bounded fresh-connection fallback for v1. */
-	async connect(launch: Launch): Promise<void> {
+	async connect(launch: Launch, fixedVersion?: 1 | 2): Promise<void> {
 		const pending = this.modules.slice();
 		const ordered: ClientProtocolModule[] = [];
 		while (pending.length) {
@@ -132,6 +133,16 @@ export class AcpClient {
 		if (this.modules.length)
 			for (const version of [1, 2] as const) this.schemas.set(version, this.compileSchema(version));
 		this.disconnect();
+		if (fixedVersion) {
+			try {
+				const result = await this.initialize(launch, fixedVersion);
+				if (result.protocolVersion !== fixedVersion) throw new Error("ACP source version mismatch");
+			} catch (error) {
+				this.disconnect();
+				throw error;
+			}
+			return;
+		}
 		let firstError: unknown;
 		try {
 			const result = await this.initialize(launch, 2);
@@ -196,11 +207,15 @@ export class AcpClient {
 	}
 
 	/** Create a conversation using the peer's directory syntax. */
-	async newSession(cwd: string, mcpServers: Json[] = []): Promise<string> {
+	async newSession(cwd: string, mcpServers: Json[] = [], metadata?: ObjectValue): Promise<string> {
 		this.requireSessions();
 		this.checkCwd(cwd);
 		this.checkMcp(mcpServers);
-		const result = await this.call("session/new", { cwd, mcpServers }, "NewSessionResponse");
+		const result = await this.call(
+			"session/new",
+			{ cwd, mcpServers, ...(metadata ? { _meta: metadata } : {}) },
+			"NewSessionResponse",
+		);
 		const id = string(result.sessionId);
 		this.model.activate(id, cwd, result);
 		return id;
@@ -211,25 +226,36 @@ export class AcpClient {
 		this.requireSessions();
 		if (this.version === 1 && !optionalObject(this.peerCapabilities.sessionCapabilities).list)
 			throw new Error("Session listing unavailable");
-		return array((await this.call("session/list", {}, "ListSessionsResponse")).sessions);
+		const sessions: Json[] = [];
+		const cursors = new Set<string>();
+		let cursor: string | undefined;
+		do {
+			const page = await this.call("session/list", cursor ? { cursor } : {}, "ListSessionsResponse");
+			sessions.push(...array(page.sessions));
+			cursor = page.nextCursor == null ? undefined : string(page.nextCursor);
+			if (cursor && (cursors.has(cursor) || cursors.size >= 1000)) throw new Error("Invalid session pagination");
+			if (cursor) cursors.add(cursor);
+		} while (cursor);
+		return sessions;
 	}
 
 	/** Replay an existing session and then synchronize its current state. */
-	async resume(id: string, cwd: string): Promise<void> {
+	async resume(id: string, cwd: string, metadata?: ObjectValue): Promise<void> {
 		this.requireSessions();
 		this.checkCwd(cwd);
 		if (this.version === 1 && !this.peerCapabilities.loadSession) throw new Error("Session loading unavailable");
 		this.model.beginReplay(id);
 		this.replaying.add(id);
 		try {
+			const params = { sessionId: id, cwd, mcpServers: [], ...(metadata ? { _meta: metadata } : {}) };
 			const result =
 				this.version === 2
 					? await this.call(
 							"session/resume",
-							{ sessionId: id, cwd, mcpServers: [], replayFrom: { type: "start" } },
+							{ ...params, replayFrom: { type: "start" } },
 							"ResumeSessionResponse",
 						)
-					: await this.call("session/load", { sessionId: id, cwd, mcpServers: [] }, "LoadSessionResponse");
+					: await this.call("session/load", params, "LoadSessionResponse");
 			this.model.activate(id, cwd, result);
 		} finally {
 			this.replaying.delete(id);
@@ -351,11 +377,13 @@ export class AcpClient {
 		rpc.onDiagnostic = (text) => this.onDiagnostic(text);
 		rpc.onClose = (error) => {
 			if (this.generation !== generation) return;
+			const lost = this.connected;
 			this.connected = false;
 			for (const module of this.modules) module.disconnected?.();
 			this.model.disconnect();
 			this.onDiagnostic(error.message);
 			this.onStatus();
+			if (lost) this.onTransportLost?.();
 		};
 		rpc.onNotification = (method, params) => {
 			if (!initialized) throw new Error("Peer notification before initialize completed");

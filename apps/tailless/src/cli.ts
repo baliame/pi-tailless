@@ -13,6 +13,7 @@ const { values } = parseArgs({
 	options: {
 		config: { type: "string", short: "c" },
 		resume: { type: "string" },
+		source: { type: "string" },
 		attach: { type: "string" },
 		help: { type: "boolean", short: "h" },
 	},
@@ -37,7 +38,7 @@ if (values.help) {
 		process.once("SIGTERM", () => {
 			void app.stop();
 		});
-		await app.start(values.resume, values.attach);
+		await app.start(values.resume, values.attach, values.source);
 	} catch (error) {
 		console.error(message(error));
 		process.exitCode = 1;

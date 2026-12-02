@@ -1,4 +1,6 @@
 /** Frontend-local extension host; API contracts are independent of extension package identity. */
+
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type {
@@ -12,6 +14,7 @@ import type {
 import { createJiti } from "jiti";
 import type { AcpClient } from "./client.ts";
 import { COMMANDS } from "./commands.ts";
+import { extensionManager } from "./extension-manifest.ts";
 import { type Json, message, RpcError } from "./json.ts";
 import type { Entity } from "./model.ts";
 import type { MarkdownTransformer } from "./presentation.ts";
@@ -71,32 +74,60 @@ export class ExtensionHost {
 	private uiOwners = new Map<string, string>();
 	private lifetimes = new Map<string, AbortController>();
 	private readonly context: ExtensionContext;
+	private clients = new Set<AcpClient>();
+	private callbackClient = new AsyncLocalStorage<AcpClient>();
 	constructor(context: ExtensionContext) {
 		this.context = context;
-		context.client.onCustomRequest = async (method, params, signal) => {
+		this.bindClient(context.client);
+	}
+
+	/** Keep capability declaration and callback dispatch scoped to one wire connection. */
+	bindClient(client: AcpClient): void {
+		if (this.clients.has(client)) return;
+		for (const name of this.capabilities.keys()) client.declare(name, this.context.client.declarations[name]);
+		this.clients.add(client);
+		client.onCustomRequest = async (method, params, signal) => {
 			const handler = this.requests.get(method);
 			if (!handler) throw new RpcError(-32601, "Method not found");
-			return handler.value(params, signal);
+			return this.callbackClient.run(client, () => handler.value(params, signal));
 		};
-		context.client.onCustomNotification = (method, params) => {
+		client.onCustomNotification = (method, params) => {
 			try {
-				this.notifications.get(method)?.value(params);
+				this.callbackClient.run(client, () => this.notifications.get(method)?.value(params));
 			} catch (error) {
-				context.ui.notify(message(error));
+				this.context.ui.notify(message(error));
 			}
 		};
 	}
 
-	/** Load a trusted extension using a fresh jiti module cache. */
+	/** Update the default source for frontend-local extension commands. */
+	showClient(client: AcpClient): void {
+		this.context.client = client;
+	}
+
+	/** Load an explicitly trusted local extension outside the managed flow. */
 	async load(path: string): Promise<void> {
+		try {
+			await this.loadVerified(path);
+		} catch (error) {
+			this.context.ui.notify(`Extension ${path}: ${message(error)}`);
+		}
+	}
+
+	/** Load a verified package and let its transaction handle any initialization failure. */
+	async loadVerified(path: string): Promise<void> {
 		const owner = resolve(path);
 		await this.unload(owner);
 		this.cleanup.set(owner, []);
 		this.lifetimes.set(owner, new AbortController());
 		const ui = this.ownedUI(owner);
+		const host = this;
 		const api: ExtensionAPI = {
-			...this.context,
 			ui,
+			get client() {
+				return host.callbackClient.getStore() ?? host.context.client;
+			},
+			sessionId: () => (this.callbackClient.getStore() ?? this.context.client).model.visible,
 			registerCommand: (name, description, run) => {
 				if (
 					COMMANDS.includes(name) ||
@@ -111,10 +142,11 @@ export class ExtensionHost {
 				this.transformers.push({ owner, value: transformer });
 			},
 			registerCapability: (name, value) => {
+				if (name === extensionManager) throw new Error("Cannot replace the built-in extension manager");
 				const existing = this.capabilities.get(name);
 				if (existing && existing !== owner) throw new Error(`Capability already registered: ${name}`);
 				this.capabilities.set(name, owner);
-				this.context.client.declare(name, value);
+				for (const client of this.clients) client.declare(name, value);
 			},
 			onRequest: (method, handler) => {
 				this.customMethod(method);
@@ -137,7 +169,7 @@ export class ExtensionHost {
 			await module.default(api);
 		} catch (error) {
 			await this.unload(owner);
-			ui.notify(`Extension ${owner}: ${message(error)}`);
+			throw error;
 		}
 		this.revision++;
 	}
@@ -165,7 +197,7 @@ export class ExtensionHost {
 			if (this.transformers[i].owner === owner) this.transformers.splice(i, 1);
 		for (const [name, registered] of this.capabilities) {
 			if (registered === owner) {
-				this.context.client.declare(name, undefined);
+				for (const client of this.clients) client.declare(name, undefined);
 				this.capabilities.delete(name);
 			}
 		}

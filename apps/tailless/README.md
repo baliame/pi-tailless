@@ -24,7 +24,6 @@ Create a local configuration file, substituting absolute paths:
     "args": ["C:/absolute/pi-acp-harness/dist/cli.js", "attach", "--url", "http://127.0.0.1:31400/acp"]
   },
   "peerCwd": "C:/absolute/workspace",
-  "extensions": ["C:/absolute/pi-tailless/apps/tailless/examples/tasks.ts"],
   "theme": "dark",
   "keybindings": {}
 }
@@ -36,9 +35,9 @@ Start a compatible ACP harness independently, then run:
 node dist/cli.js --config C:\absolute\config.json
 ```
 
-The endpoint can be any ACP executable or existing remote connector. It is spawned directly with argv; stdout is ACP JSONL, stderr diagnostics. `endpoint.cwd` is an optional local launch directory relative to the config. `peerCwd` is an absolute directory in the harness environment; extension paths are relative to the config. Environment inherits locally, with optional `endpoint.env` overrides. Configuration does not provision a server.
+The endpoint can be any ACP executable or existing remote connector. It is spawned directly with argv; stdout is ACP JSONL, stderr diagnostics. `endpoint.cwd` is an optional local launch directory relative to the config. `peerCwd` is an absolute directory in the harness environment. Environment inherits locally, with optional `endpoint.env` overrides. Configuration does not provision a server.
 
-`/help` lists commands. `/tasks` is a native capability consumer; `/task-widget` is supplied by the optional frontend example. Both show unavailable when the peer omits `com.example/tasks` version 1. `/config` selects advertised model/thinking choices. `/sessions`, `/new`, `/switch <id>` and `/resume <id>` manage the view and remote sessions.
+`/help` lists commands. `/tasks` is a native capability consumer and shows unavailable when the peer omits `com.example/tasks` version 1. `/config` selects advertised model/thinking choices. `/sessions`, `/new`, `/switch <id>` and `/resume <id>` manage the view and remote sessions.
 
 Ordinary startup and `/connect` create a new conversation. `/sessions` selects an existing conversation and resumes with that session's advertised workspace. For explicit `/resume <id>` or startup `--resume <id>`, set `peerCwd` to its original workspace. A peer may reject resuming a session still owned by another connected client; disconnect that client before handing it over.
 
@@ -48,9 +47,23 @@ To verify persistence with the separate harness demo, submit `slow message`, rec
 
 Esc cancels foreground work, Ctrl+C clears input, Ctrl+D exits an empty editor, Ctrl+O toggles tool expansion and Ctrl+T toggles reasoning. Permission dialogs identify their session and require an explicit choice. `/close` uses v2 close; `/quit` restores the terminal and disconnects. Keybindings are configurable. V1 and v2 are negotiated per connection; v2 is a pinned draft, so compatibility with arbitrary future drafts is not implied.
 
+## Optional local hub and remote sources
+
+Keep the single `endpoint` configuration for ordinary remote-only use. To browse independent sources, replace `endpoint` and `peerCwd` with a `sources` array. Each source has `id`, `kind` (`local` or `remote`), `endpoint` (same command/args/env/cwd shape), and `peerCwd`. Set `version: 1` or `2` on an explicitly version-pinned local lane. For a hub, the endpoint invokes the independently installed hub's `connect --config …` command. The hub and Pi Durable are not frontend dependencies.
+
+When using `sources`, startup opens a combined picker. Escape leaves the editor idle. `/sessions` opens it again; `/new local` and `/new remote` choose a source, while bare `/new` follows the visible conversation or asks when there is none. `/resume <source-id> <session-id>` and `--source <source-id> --resume <session-id>` bypass the picker. Each row retains the source's workspace and identity. An unavailable source never redirects to the other. Quitting releases connectors rather than stopping the local daemon.
+
+## Managed frontend extensions
+
+Tailless ships the ACP extension manager. The selected harness or hub profile offers the maximum allowed set. To authorize execution from a trusted source, configure `extensionSigners` as an array of locally obtained Ed25519 SPKI public-key PEM strings (with JSON `\n` escapes). Set it at the top level for a lone endpoint, or on its `sources` entry. A hub source can also set `profileExtensionSigners` to a map from profile ID to a key array, overriding that source's default keys for the profile. Use authenticated connectors. Never trust a key merely because it was offered by the endpoint.
+
+A fresh disagreement shows individual choices. Opt-outs are remembered for that source even across updates; exact new versions/digests require new approval. Choose core only to proceed without optional code. The private local cache avoids re-downloading verified artifacts; cache presence is not consent. The Windows cache and authority choice records are under `%USERPROFILE%\AppData\Local\pi-tailless\extension-manager`. A clean automatic reconnect uses only the unchanged approved cached subset, without a dialog or transfer. New choices can be reviewed on a fresh connect. A downloaded package has the local permissions of Tailless, not a sandbox.
+
+Configured and auto-discovered local extension paths no longer activate for connected sessions. A peer without negotiation still supports core ACP. Ship UI-only extensions through the same harness offer, with no native counterpart required.
+
 ## Optional experimental shared sessions
 
-Enable the paired L2 modules before initialization and load the L3 queue UI separately:
+Enable the paired L2 modules before initialization. The historical L3 queue UI is a separate extension; it is not implicitly activated by the connector:
 
 ```json
 {
@@ -60,7 +73,6 @@ Enable the paired L2 modules before initialization and load the L3 queue UI sepa
   },
   "peerCwd": "C:/absolute/workspace",
   "experimental": ["multi-client-attach", "prompt-delivery"],
-  "extensions": ["C:/absolute/pi-tailless/apps/tailless/dist/capabilities/shared-queue.js"],
   "theme": "dark",
   "keybindings": {}
 }
